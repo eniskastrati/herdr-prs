@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    { "title": "Pull requests", "command": "tab.new", "args": { "name": "Pull requests", "mod": "prs", "props": { "view": "prs" } }, "words": "github ghe pr review" },
+    { "title": "Issues", "command": "tab.new", "args": { "name": "Issues", "mod": "prs", "props": { "view": "issues" } }, "words": "github ghe issue" }
+  ]
+}
