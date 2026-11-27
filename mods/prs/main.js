@@ -54,6 +54,8 @@ export default class PullRequests extends View {
     this.data = load("cache", {});   // host -> { prs: {authored, review, others}, issues: {...} }
     this.version = 0;                // bumped when data changes, for the sections memo
     this.details = new Map();        // item key -> loaded detail
+    this.prefetchActive = 0;
+    this.hovered = null;
     this.patches = new Map();        // item key -> files with patches
     this.errors = {};
     this.avatars = {};       // `${host}/${login}` -> path under the app home
@@ -219,35 +221,66 @@ export default class PullRequests extends View {
     const known = this.details.get(key);
     if (!quiet || this.detail?.key !== key) this.detail = known ?? { ...item, loading: true, key };
     if (this.tab === "code") this.loadFiles(cx);
-    this.fetchDetail(item, cx).then(d => {
-      if (!d || this.selected !== key) return;
-      this.detail = d;
-      if (this.tab === "code") this.loadFiles(cx, true);
-      cx.notify();
-    }, e => {
-      if (this.selected === key && !known) { this.detail = { ...item, key, error: String(e.message ?? e) }; cx.notify(); }
+    cx.spawn(async cx => {
+      try {
+        const d = await this.fetchDetail(item);
+        if (!d || this.selected !== key) return;
+        this.detail = d;
+        if (this.tab === "code") this.loadFiles(cx, true);
+        cx.notify();
+        const people = [d.author, ...(d.assignees ?? []), ...(d.requested ?? []), ...(d.reviews ?? []).map(r => r.author),
+          ...(d.timeline ?? []).map(t => t.author ?? t.commit?.author?.user)];
+        await this.fetchAvatars(people.filter(Boolean).map(a => [d.host, a]), cx);
+      } catch (e) {
+        if (this.selected === key && !known) { this.detail = { ...item, key, error: String(e.message ?? e) }; cx.notify(); }
+      }
     });
   }
 
   // One request per item at a time; hovering a row starts it early.
-  fetchDetail(item, cx) {
+  fetchDetail(item) {
     this.inflight ??= new Map();
     if (this.inflight.has(item.key)) return this.inflight.get(item.key);
+    const isPull = item.kind ? item.kind === "pr" : this.view === "prs";
     const job = (async () => {
-      const d = this.view === "prs" ? await gh.loadPull(item.host, item.repo, item.number) : await gh.loadIssue(item.host, item.repo, item.number);
+      const d = isPull ? await gh.loadPull(item.host, item.repo, item.number) : await gh.loadIssue(item.host, item.repo, item.number);
       const detail = { ...d, key: item.key };
       this.details.set(item.key, detail);
-      const people = [d.author, ...(d.assignees ?? []), ...(d.requested ?? []), ...(d.reviews ?? []).map(r => r.author),
-        ...(d.timeline ?? []).map(t => t.author ?? t.commit?.author?.user)];
-      this.fetchAvatars(people.filter(Boolean).map(a => [d.host, a]), cx);
       return detail;
     })().finally(() => this.inflight.delete(item.key));
     this.inflight.set(item.key, job);
     return job;
   }
 
-  prefetch(item, cx) {
-    if (!this.details.has(item.key)) this.fetchDetail(item, cx).catch(() => {});
+  hoverRow(item, hovered, cx) {
+    if (!hovered) {
+      if (this.hovered?.item.key === item.key) this.hovered = null;
+      return;
+    }
+    const visit = { item, ready: false, view: this.view };
+    this.hovered = visit;
+    cx.timer.after(300, cx => {
+      if (this.hovered !== visit || this.view !== visit.view) return;
+      visit.ready = true;
+      this.prefetch(cx);
+    });
+  }
+
+  prefetch(cx) {
+    const visit = this.hovered;
+    if (!visit?.ready || visit.view !== this.view || this.prefetchActive >= 2) return;
+    const item = visit.item;
+    if (this.details.has(item.key) || this.inflight?.has(item.key)) return;
+    visit.ready = false;
+    this.prefetchActive++;
+    cx.spawn(async cx => {
+      try { await this.fetchDetail(item); } catch { /* A click surfaces errors. */ }
+      finally {
+        this.prefetchActive--;
+        // Only the still-hovered row may wait for a slot. Cache-only loads don't redraw.
+        this.prefetch(cx);
+      }
+    });
   }
 
   loadFiles(cx, force = false) {
@@ -389,7 +422,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
     const checks = pr ? this.checksIcon(i.checks) : null;
     return h_flex().id(`row-${i.key}`).w_full().px(10).py(8).gap(10).items_start().rounded(8).cursor_pointer()
       .when(selected, e => e.bg(t.selected)).hover(s => s.bg(t.hover)).on_click((_e, cx) => this.select(i, cx))
-      .on_hover((hovered, cx) => { if (hovered) this.prefetch(i, cx); })
+      .on_hover((hovered, cx) => this.hoverRow(i, hovered, cx))
       .child(div().pt(1).w(18).flex_none().child(this.stateIcon(i)))
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(h_flex().min_w(0).gap(6).items_center()
@@ -519,7 +552,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
             .child(div().text_color(t.ansi3).child(d.baseRefName))
             .when(d.mergeable === "CONFLICTING", e => e.child(icon("alert").size(12).text_color(t.ansi3).tooltip("Merge conflicts")))
             .child(icon("arrow-left").size(12).text_color(t.dim))
-            .child(div().text_color(t.muted).truncate().child(d.headRefName))
+            .child(div().text_color(t.muted).truncate().child(d.headRefName ?? ""))
             .child(div().flex_1())
             .child(h_flex().gap(5).items_center().font_family(settings().ui_font ?? "Geist").text_color(t.muted)
               .child(icon("file").size(12)).child(`${d.changedFiles ?? "?"} ${d.changedFiles === 1 ? "file" : "files"}`))
@@ -545,7 +578,8 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
     const t = this.t;
     return h_flex().gap(10).items_center().min_h(26)
       .child(h_flex().w(96).flex_none().gap(7).items_center().text_size(12.5).text_color(t.muted).child(icon(glyph).size(13)).child(label))
-      .child(h_flex().flex_1().gap(6).items_center().flex_wrap().text_size(12.5).child(content));
+      .child(h_flex().flex_1().gap(6).items_center().flex_wrap().text_size(12.5)
+        .children((Array.isArray(content) ? content : [content]).filter(value => value != null)));
   }
 
   summary(d, pr) {
@@ -561,14 +595,14 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
         h_flex().id(`rv-${n}`).gap(5).items_center().tooltip(`${r.who?.login ?? r.who?.name}: ${r.state.toLowerCase().replace("_", " ")}`)
           .child(div().p(1).rounded_full().border_1().border_color(reviewState(r.state)).child(this.avatar(d.host, r.who, 18)))) : div().text_color(t.dim).child("None"))))
       .when((d.assignees ?? []).length > 0, e => e.child(this.field("person", "Assignees", d.assignees.map((a, n) =>
-        h_flex().id(`as-${n}`).gap(5).items_center().child(this.avatar(d.host, a, 18)).child(a.login)))))
+        h_flex().id(`as-${n}`).gap(5).items_center().child(this.avatar(d.host, a, 18)).child(a.login ?? "ghost")))))
       .child(this.field("tag", "Labels", (d.labels ?? []).length ? d.labels.map(l => this.label(l, `d-${l.name}`)) : div().text_color(t.dim).child("None")))
       .when(bad.length > 0, e => e.child(v_flex().mt(6).gap(2)
         .child(div().text_size(12.5).text_color(t.muted).pb(2).child("Checks needing attention"))
         .children(bad.map((c, n) => h_flex().id(`check-${n}`).gap(8).items_center().px(6).py(3).rounded(6).text_size(12.5)
           .when(Boolean(c.url), e => e.cursor_pointer().hover(s => s.bg(t.hover)).on_click(() => gh.open(c.url)))
           .child(this.checksIcon(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(c.state) ? "FAILURE" : "PENDING"))
-          .child(div().flex_1().truncate().child(c.name)).child(div().text_size(11).text_color(t.dim).child((c.state ?? "").toLowerCase()))))))
+          .child(div().flex_1().truncate().child(c.name ?? "Unnamed check")).child(div().text_size(11).text_color(t.dim).child((c.state ?? "").toLowerCase()))))))
       .child(h_flex().mt(10).gap(6).items_center().text_size(12.5).text_color(t.muted).child("Description").child(icon("chevron-down").size(11)))
       .child(div().text_size(13.5).text_color(t.foreground).child(d.body?.trim()
         ? TextView.markdown(`body-${d.key}`, linkRefs(d.body, d.host, d.repo)).selectable(true)
