@@ -49,8 +49,12 @@ export default class PullRequests extends View {
     this.filters = load("filters", {});
     this.hostFilter = load("host", null);
     this.collapsed = load("collapsed", {});
-    this.hosts = [];
-    this.data = {};          // host -> { prs: {authored, review, others}, issues: {...} }
+    // Last load, shown at once while the new one runs.
+    this.hosts = load("hosts", []);
+    this.data = load("cache", {});   // host -> { prs: {authored, review, others}, issues: {...} }
+    this.version = 0;                // bumped when data changes, for the sections memo
+    this.details = new Map();        // item key -> loaded detail
+    this.patches = new Map();        // item key -> files with patches
     this.errors = {};
     this.avatars = {};       // `${host}/${login}` -> path under the app home
     this.selected = null;    // item key
@@ -69,6 +73,10 @@ export default class PullRequests extends View {
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.query = "";
     if (checking()) return;
+    cx.spawn(async (cx) => {
+      for (const host of this.hosts) for (const [login, path] of Object.entries(await gh.knownAvatars(host))) this.avatars[`${host}/${login}`] = path;
+      cx.notify();
+    });
     this.refresh(cx);
     cx.timer.every(REFRESH_MS, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
     cx.spawn(async (cx) => {
@@ -92,28 +100,46 @@ export default class PullRequests extends View {
 
   // ---- data ----
 
+  // The shown view first, section by section as each search returns; then the other view quietly.
   refresh(cx) {
     if (this.loading) return;
     this.loading = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (!this.hosts.length) this.hosts = await gh.hosts();
-        await Promise.all(this.hosts.map(async (host) => {
-          try {
-            const [prs, issues] = await Promise.all([gh.loadPulls(host), gh.loadIssues(host)]);
-            this.data[host] = { prs, issues };
-            delete this.errors[host];
-          } catch (e) { this.errors[host] = String(e.message ?? e); }
-        }));
+        if (!this.hosts.length) { this.hosts = await gh.hosts(); save("hosts", this.hosts); }
+        const first = this.view, second = first === "prs" ? "issues" : "prs";
+        await Promise.all(this.hosts.map(host => this.loadView(host, first, cx)));
         this.loadedAt = Date.now();
+        this.loading = false;
+        cx.notify();
+        if (this.selected) this.openDetail(this.selected, cx, true);
+        await Promise.all(this.hosts.map(host => this.loadView(host, second, cx)));
+        save("cache", this.data);
       } finally {
         this.loading = false;
         cx.notify();
       }
-      if (this.selected) this.openDetail(this.selected, cx, true);
-      await this.fetchAvatars(this.allItems().map(i => [i.host, i.author]), cx);
     });
+  }
+
+  async loadView(host, view, cx) {
+    const sections = SECTIONS[view].map(([id]) => id);
+    const reposOf = () => [...new Set(["authored", "review"].flatMap(id => this.data[host]?.prs?.[id] ?? []).map(i => i.repo))].sort();
+    const set = (id, items) => {
+      this.data[host] ??= {};
+      this.data[host][view] = { ...this.data[host][view], [id]: items };
+      this.version++;
+      cx.notify();
+      this.fetchAvatars(items.map(i => [host, i.author]), cx);
+    };
+    try {
+      const before = reposOf().join(" ");
+      await Promise.all(sections.map(async id => set(id, await gh.loadSection(host, view, id, reposOf()))));
+      // Others ran on the repos known before; run it again if the first two brought new ones.
+      if (view === "prs" && reposOf().join(" ") !== before) set("others", await gh.loadSection(host, view, "others", reposOf()));
+      delete this.errors[host];
+    } catch (e) { this.errors[host] = String(e.message ?? e); cx.notify(); }
   }
 
   async fetchAvatars(pairs, cx) {
@@ -135,6 +161,14 @@ export default class PullRequests extends View {
 
   // Sections with the search, filters, host and sort applied; an item shows in its first section only.
   sections() {
+    const memo = JSON.stringify([this.version, this.view, this.query, this.sort, this.filters, this.hostFilter, this.hosts]);
+    if (this.memo?.key === memo) return this.memo.value;
+    const value = this.computeSections();
+    this.memo = { key: memo, value };
+    return value;
+  }
+
+  computeSections() {
     const seen = new Set(), q = this.query.trim().toLowerCase();
     const terms = q.split(/\s+/).filter(Boolean);
     const matches = (i) => terms.every(term => {
@@ -178,35 +212,56 @@ export default class PullRequests extends View {
     cx.notify();
   }
 
+  // Shows what's known at once (the list row, or the last load), then the fresh detail.
   openDetail(key, cx, quiet = false) {
     const item = this.allItems().find(i => i.key === key);
     if (!item) return;
-    if (!quiet || this.detail?.key !== key) this.detail = { ...item, loading: true, key };
-    cx.spawn(async (cx) => {
-      try {
-        const d = item.number && this.view === "prs" ? await gh.loadPull(item.host, item.repo, item.number) : await gh.loadIssue(item.host, item.repo, item.number);
-        if (this.selected !== key) return;
-        this.detail = { ...d, key };
-        if (this.tab === "code") this.loadFiles(cx, true);
-        cx.notify();
-        const people = [d.author, ...(d.assignees ?? []), ...(d.requested ?? []), ...(d.reviews ?? []).map(r => r.author),
-          ...(d.timeline ?? []).map(t => t.author ?? t.commit?.author?.user)];
-        await this.fetchAvatars(people.filter(Boolean).map(a => [d.host, a]), cx);
-      } catch (e) {
-        if (this.selected === key) { this.detail = { ...item, key, error: String(e.message ?? e) }; cx.notify(); }
-      }
+    const known = this.details.get(key);
+    if (!quiet || this.detail?.key !== key) this.detail = known ?? { ...item, loading: true, key };
+    if (this.tab === "code") this.loadFiles(cx);
+    this.fetchDetail(item, cx).then(d => {
+      if (!d || this.selected !== key) return;
+      this.detail = d;
+      if (this.tab === "code") this.loadFiles(cx, true);
+      cx.notify();
+    }, e => {
+      if (this.selected === key && !known) { this.detail = { ...item, key, error: String(e.message ?? e) }; cx.notify(); }
     });
+  }
+
+  // One request per item at a time; hovering a row starts it early.
+  fetchDetail(item, cx) {
+    this.inflight ??= new Map();
+    if (this.inflight.has(item.key)) return this.inflight.get(item.key);
+    const job = (async () => {
+      const d = this.view === "prs" ? await gh.loadPull(item.host, item.repo, item.number) : await gh.loadIssue(item.host, item.repo, item.number);
+      const detail = { ...d, key: item.key };
+      this.details.set(item.key, detail);
+      const people = [d.author, ...(d.assignees ?? []), ...(d.requested ?? []), ...(d.reviews ?? []).map(r => r.author),
+        ...(d.timeline ?? []).map(t => t.author ?? t.commit?.author?.user)];
+      this.fetchAvatars(people.filter(Boolean).map(a => [d.host, a]), cx);
+      return detail;
+    })().finally(() => this.inflight.delete(item.key));
+    this.inflight.set(item.key, job);
+    return job;
+  }
+
+  prefetch(item, cx) {
+    if (!this.details.has(item.key)) this.fetchDetail(item, cx).catch(() => {});
   }
 
   loadFiles(cx, force = false) {
     const d = this.detail;
-    if (!d || d.kind !== "pr" || (this.files && !force)) return;
+    if (!d || d.kind !== "pr") return;
     const key = d.key;
+    if (!this.files && this.patches.has(key)) this.files = this.patches.get(key);
+    if (this.files && !force) return;
     cx.spawn(async (cx) => {
       try {
         const files = await gh.loadFiles(d.host, d.repo, d.number);
+        this.patches.set(key, files);
         if (this.selected === key) this.files = files;
-      } catch (e) { if (this.selected === key) this.files = { error: String(e.message ?? e) }; }
+      } catch (e) { if (this.selected === key && !this.files) this.files = { error: String(e.message ?? e) }; }
       cx.notify();
     });
   }
@@ -234,7 +289,7 @@ export default class PullRequests extends View {
     }
     this.confirming = false; this.merging = true; this.note = null;
     cx.spawn(async (cx) => {
-      try { await gh.merge(d.host, d.repo, d.number, d.mergeMethod); this.note = `Merged #${d.number}`; this.refresh(cx); }
+      try { await gh.merge(d.host, d.repo, d.number, d.mergeMethod); this.note = `Merged #${d.number}`; this.details.delete(d.key); this.refresh(cx); }
       catch (e) { this.note = `Merge failed: ${e.message ?? e}`; }
       finally { this.merging = false; cx.notify(); }
     });
@@ -276,7 +331,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   // ---- ui pieces ----
 
   avatar(host, a, size = 16) {
-    const t = colors(), path = a?.login && this.avatars[`${host}/${a.login}`];
+    const t = this.t, path = a?.login && this.avatars[`${host}/${a.login}`];
     const initial = (a?.login ?? a?.name ?? "?").slice(0, 1).toUpperCase();
     return Avatar.new().w(size).h(size).flex_none().rounded_full().overflow_hidden().bg(t.raised)
       .when(Boolean(path), (e) => e.image(AvatarImage.new(path).size_full()))
@@ -284,7 +339,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   button(id, glyph, label, onClick, { active = false, chevron = false } = {}) {
-    const t = colors();
+    const t = this.t;
     return h_flex().id(id).h(32).px(12).gap(7).items_center().flex_none().rounded(8).border_1().border_color(active ? t.accent : t.border)
       .bg(active ? t.selected : t.background).cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => { onClick(cx); cx.notify(); })
       .when(Boolean(glyph), e => e.child(icon(glyph).size(14).text_color(t.muted)))
@@ -293,20 +348,20 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   iconButton(id, glyph, onClick, tip) {
-    const t = colors();
+    const t = this.t;
     return div().id(id).w(28).h(28).flex().flex_none().items_center().justify_center().rounded(6).cursor_pointer()
       .hover(s => s.bg(t.hover)).tooltip(tip).on_click((_e, cx) => { onClick(cx); cx.notify(); }).child(icon(glyph).size(14).text_color(t.muted));
   }
 
   chip(id, label, on, onClick) {
-    const t = colors();
+    const t = this.t;
     return div().id(id).px(10).py(4).rounded(14).text_size(12).cursor_pointer().border_1()
       .border_color(on ? t.accent : t.border).bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.muted)
       .hover(s => s.bg(t.hover)).on_click((_e, cx) => { onClick(cx); cx.notify(); }).child(label);
   }
 
   stateIcon(i) {
-    const t = colors();
+    const t = this.t;
     if (this.view === "issues" || i.kind === "issue") return icon(i.state === "CLOSED" ? "issue-closed" : "issue-opened").size(15).text_color(i.state === "CLOSED" ? t.ansi5 : t.ansi2);
     if (i.merged || i.state === "MERGED") return icon("git-merge").size(15).text_color(t.ansi5);
     if (i.state === "CLOSED") return icon("git-pull-request-closed").size(15).text_color(t.ansi1);
@@ -316,7 +371,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   checksIcon(state, size = 13) {
-    const t = colors();
+    const t = this.t;
     if (!state) return null;
     if (state === "SUCCESS") return icon("check-circle").size(size).text_color(t.ansi2);
     if (state === "FAILURE" || state === "ERROR") return icon("x-circle").size(size).text_color(t.ansi1);
@@ -324,16 +379,17 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   reviewIcon(decision) {
-    const t = colors();
+    const t = this.t;
     const color = decision === "APPROVED" ? t.ansi2 : decision === "CHANGES_REQUESTED" ? t.ansi1 : t.dim;
     return icon("person").size(13).text_color(color);
   }
 
   row(i, compact) {
-    const t = colors(), selected = this.selected === i.key, pr = this.view === "prs";
+    const t = this.t, selected = this.selected === i.key, pr = this.view === "prs";
     const checks = pr ? this.checksIcon(i.checks) : null;
     return h_flex().id(`row-${i.key}`).w_full().px(10).py(8).gap(10).items_start().rounded(8).cursor_pointer()
       .when(selected, e => e.bg(t.selected)).hover(s => s.bg(t.hover)).on_click((_e, cx) => this.select(i, cx))
+      .on_hover((hovered, cx) => { if (hovered) this.prefetch(i, cx); })
       .child(div().pt(1).w(18).flex_none().child(this.stateIcon(i)))
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(h_flex().min_w(0).gap(6).items_center()
@@ -359,7 +415,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   toolbar() {
-    const t = colors(), hostLabel = this.hostFilter ? short(this.hostFilter) : "All";
+    const t = this.t, hostLabel = this.hostFilter ? short(this.hostFilter) : "All";
     return v_flex().gap(10).flex_none()
       .child(h_flex().gap(8).items_center()
         .child(h_flex().id("search").flex_1().min_w(120).h(32).px(10).gap(8).items_center().rounded(8).border_1()
@@ -396,7 +452,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   list(compact) {
-    const t = colors(), sections = this.sections();
+    const t = this.t, sections = this.sections();
     const empty = !this.hosts.some(h => this.data[h]);
     const errors = Object.entries(this.errors);
     return div().flex_1().min_h(0).relative()
@@ -421,7 +477,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   // ---- detail ----
 
   detailView() {
-    const t = colors(), d = this.detail, pr = d.kind === "pr" || this.view === "prs";
+    const t = this.t, d = this.detail, pr = d.kind === "pr" || this.view === "prs";
     const passing = (d.checks && Array.isArray(d.checks)) ? d.checks.filter(c => c.state === "SUCCESS").length : 0;
     const local = this.localRepo(d);
     const canMerge = pr && d.state === "OPEN" && !d.isDraft && d.mergeable !== "CONFLICTING" && !d.loading;
@@ -486,14 +542,14 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   field(glyph, label, content) {
-    const t = colors();
+    const t = this.t;
     return h_flex().gap(10).items_center().min_h(26)
       .child(h_flex().w(96).flex_none().gap(7).items_center().text_size(12.5).text_color(t.muted).child(icon(glyph).size(13)).child(label))
       .child(h_flex().flex_1().gap(6).items_center().flex_wrap().text_size(12.5).child(content));
   }
 
   summary(d, pr) {
-    const t = colors();
+    const t = this.t;
     const reviewState = (s) => ({ APPROVED: t.ansi2, CHANGES_REQUESTED: t.ansi1, COMMENTED: t.muted, DISMISSED: t.dim }[s] ?? t.ansi3);
     const reviewers = [
       ...(d.reviews ?? []).map(r => ({ who: r.author, state: r.state })),
@@ -520,7 +576,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   timeline(d) {
-    const t = colors(), items = [...(d.timeline ?? [])].reverse();
+    const t = this.t, items = [...(d.timeline ?? [])].reverse();
     const when = (n) => n.createdAt ?? n.submittedAt ?? n.commit?.committedDate;
     if (!items.length) return div().text_size(12.5).text_color(t.dim).child("Nothing yet.");
     return v_flex().gap(8).pt(4).children(items.map((n, k) => {
@@ -556,7 +612,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   }
 
   code(d) {
-    const t = colors();
+    const t = this.t;
     if (!this.files) return div().text_size(12.5).text_color(t.dim).child("Loading files…");
     if (this.files.error) return div().text_size(12.5).text_color(t.ansi1).child(this.files.error);
     const viewed = Object.values(d.viewed ?? {}).filter(Boolean).length;
@@ -597,7 +653,7 @@ cd "$existing" && exec "\${SHELL:-zsh}" -l`;
   // ---- render ----
 
   render(cx) {
-    const t = colors();
+    const t = this.t = colors();
     const showDetail = Boolean(this.detail), compact = showDetail;
     const title = this.view === "prs" ? "Pull requests" : "Issues";
     const listPane = v_flex().size_full().min_w(0).px(showDetail ? 14 : 0).pt(14).gap(10)

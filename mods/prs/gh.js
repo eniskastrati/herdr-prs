@@ -1,5 +1,6 @@
 // GitHub data through the `gh` CLI, for every host it is logged in to (github.com, GHE).
 import { exec, readTextFile, home, appHome } from "herdr";
+import { readdir } from "fs/promises";
 
 const AVATARS = "cache/prs/avatars";
 
@@ -61,24 +62,24 @@ function normalize(host, n) {
   };
 }
 
-// Sections in order; an item shows only in the first section that has it.
-export async function loadPulls(host) {
-  const [authored, review] = await Promise.all([
-    search(host, "is:pr is:open archived:false author:@me sort:updated-desc", PR_FIELDS),
-    search(host, "is:pr is:open archived:false review-requested:@me sort:updated-desc", PR_FIELDS),
-  ]);
-  const repos = [...new Set([...authored, ...review].map(p => p.repo))];
-  const others = repos.length ? await search(host, `is:pr is:open archived:false sort:updated-desc ${repos.map(r => `repo:${r}`).join(" ")}`, PR_FIELDS) : [];
-  return { authored, review, others };
-}
+// One search per section, so each can show as soon as it's back. "others" needs the repos
+// from the PRs you authored or review; it runs on what the last load knew and again if they changed.
+const QUERIES = {
+  prs: {
+    authored: () => "is:pr is:open archived:false author:@me sort:updated-desc",
+    review: () => "is:pr is:open archived:false review-requested:@me sort:updated-desc",
+    others: (repos) => repos.length ? `is:pr is:open archived:false sort:updated-desc ${repos.map(r => `repo:${r}`).join(" ")}` : null,
+  },
+  issues: {
+    assigned: () => "is:issue is:open archived:false assignee:@me sort:updated-desc",
+    created: () => "is:issue is:open archived:false author:@me sort:updated-desc",
+    mentioned: () => "is:issue is:open archived:false mentions:@me sort:updated-desc",
+  },
+};
 
-export async function loadIssues(host) {
-  const [assigned, created, mentioned] = await Promise.all([
-    search(host, "is:issue is:open archived:false assignee:@me sort:updated-desc", ISSUE_FIELDS),
-    search(host, "is:issue is:open archived:false author:@me sort:updated-desc", ISSUE_FIELDS),
-    search(host, "is:issue is:open archived:false mentions:@me sort:updated-desc", ISSUE_FIELDS),
-  ]);
-  return { assigned, created, mentioned };
+export async function loadSection(host, view, id, repos = []) {
+  const q = QUERIES[view][id](repos);
+  return q ? search(host, q, view === "prs" ? PR_FIELDS : ISSUE_FIELDS, id === "others" ? 30 : 50) : [];
 }
 
 // ---- details ----
@@ -178,13 +179,24 @@ export function copy(text) { return exec("sh", ["-c", 'printf %s "$1" | pbcopy',
 
 // Avatars are files under the app home, so image() can draw them. Returns the paths now on disk.
 const avatarJobs = new Map();
+let onDisk = null;
+async function cached() {
+  if (!onDisk) onDisk = readdir(`${appHome()}/${AVATARS}`).then(names => new Set(names)).catch(() => new Set());
+  return onDisk;
+}
+export async function knownAvatars(host) {
+  const names = await cached(), out = {};
+  for (const n of names) if (n.startsWith(`${host}-`) && n.endsWith(".png")) out[n.slice(host.length + 1, -4)] = `${AVATARS}/${n}`;
+  return out;
+}
 export async function avatar(host, login, url) {
   if (!login || !url) return null;
   const rel = `${AVATARS}/${host}-${login.replace(/[^\w.-]/g, "_")}.png`;
   if (!avatarJobs.has(rel)) {
     avatarJobs.set(rel, (async () => {
       const abs = `${appHome()}/${rel}`;
-      if ((await exec("test", ["-s", abs])).code === 0) return rel;
+      if ((await cached()).has(rel.split("/").pop())) return rel;
+      await exec("mkdir", ["-p", `${appHome()}/${AVATARS}`]);
       const r = await exec("curl", ["-sfL", "--max-time", "15", "-o", abs, url]);
       return r.code === 0 ? rel : null;
     })().catch(() => null));
